@@ -529,3 +529,668 @@ User Instruction: "Create a login page"
 
 ---
 
+## 3. Пайплайн потоковой передачи ответов (SSE Streaming)
+
+### Описание
+Обеспечивает двунаправленную связь между сервером и клиентом в реальном времени используя Server-Sent Events (SSE). Клиенты подписываются на поток и получают обновления по мере выполнения AI операций.
+
+### Точка входа
+- **API маршрут:** `GET /api/chat/[project_id]/stream`
+- **Файл:** `app/api/chat/[project_id]/stream/route.ts`
+
+### ASCII схема
+
+```
+┌──────────────────────┐
+│  Client establishes  │
+│  SSE connection      │
+│  GET /stream         │
+└──────────┬───────────┘
+           │
+           ▼
+┌─────────────────────────────────────┐
+│  Create ReadableStream              │
+│  ─────────────────────────          │
+│  Headers:                           │
+│  - Content-Type: text/event-stream  │
+│  - Cache-Control: no-cache          │
+│  - Connection: keep-alive           │
+└──────────┬──────────────────────────┘
+           │
+           ▼
+┌─────────────────────────────────────┐
+│  Register with StreamManager        │
+│  ─────────────────────────          │
+│  streamManager.addStream(           │
+│    projectId,                       │
+│    controller                       │
+│  )                                  │
+└──────────┬──────────────────────────┘
+           │
+           ▼
+┌─────────────────────────────────────┐
+│  Send welcome event                 │
+│  ─────────────────────────          │
+│  data: {                            │
+│    type: "connected",               │
+│    data: {                          │
+│      projectId: "...",              │
+│      timestamp: "..."               │
+│    }                                │
+│  }                                  │
+└──────────┬──────────────────────────┘
+           │
+           ▼
+┌─────────────────────────────────────┐
+│  Start heartbeat (every 30s)        │
+│  ─────────────────────────          │
+│  Prevent connection timeout         │
+└──────────┬──────────────────────────┘
+           │
+           ├─────────────────────────────────┐
+           │                                 │
+           ▼                                 ▼
+  ┌──────────────────┐          ┌──────────────────────┐
+  │  Receive events  │          │  On disconnect       │
+  │  from services   │          │  ─────────────────   │
+  │  ──────────────  │          │  1. Clear heartbeat  │
+  │  For each event: │          │  2. removeStream()   │
+  │  1. Format SSE   │          └──────────────────────┘
+  │  2. Enqueue      │
+  │  3. Client recv  │
+  └──────────────────┘
+```
+
+### Типы событий SSE
+
+```typescript
+// 1. Connected - подтверждение подключения
+{type: 'connected', data: {projectId, timestamp}}
+
+// 2. Message - сообщения от AI (streaming или complete)
+{type: 'message', data: {
+  id, role, content,
+  isStreaming?: boolean,
+  metadata?: any
+}}
+
+// 3. Tool Use - уведомления о выполнении инструментов
+{type: 'tool', data: {
+  toolName, filePath,
+  action, summary
+}}
+
+// 4. Status - изменения статуса выполнения
+{type: 'status', data: {status: 'processing' | 'completed' | 'error'}}
+
+// 5. Heartbeat - keep-alive пинг
+{type: 'heartbeat', data: {timestamp}}
+
+// 6. Error - сообщения об ошибках
+{type: 'error', data: {message, code?, stack?}}
+```
+
+### StreamManager - центральный координатор
+
+**Файл:** `lib/services/stream.ts`
+
+```typescript
+class StreamManager {
+  private streams = new Map<projectId, Set<Controller>>();
+
+  // Регистрация подключения
+  addStream(projectId, controller) {
+    if (!this.streams.has(projectId)) {
+      this.streams.set(projectId, new Set());
+    }
+    this.streams.get(projectId).add(controller);
+  }
+
+  // Удаление подключения
+  removeStream(projectId, controller) {
+    this.streams.get(projectId)?.delete(controller);
+  }
+
+  // Broadcast события всем подписчикам проекта
+  publish(projectId, event: RealtimeEvent) {
+    const controllers = this.streams.get(projectId);
+    if (!controllers) return;
+
+    const encoded = new TextEncoder().encode(
+      `data: ${JSON.stringify(event)}\n\n`
+    );
+
+    for (const controller of controllers) {
+      try {
+        controller.enqueue(encoded);
+      } catch (err) {
+        // Connection closed, remove it
+        this.removeStream(projectId, controller);
+      }
+    }
+  }
+}
+
+export const streamManager = new StreamManager();
+```
+
+### Используемые промпты
+Промпты **НЕ используются** напрямую. Этот пайплайн только транспортирует события.
+
+---
+
+## 4. Пайплайн выполнения CLI команд
+
+### Описание
+Управляет выполнением AI команд через различные CLI сервисы. Каждый сервис (Claude, Codex, Cursor, GLM, Qwen) имеет свою реализацию, но следует общему паттерну.
+
+### ASCII схема (общий паттерн)
+
+```
+AI Instruction готов к выполнению
+         │
+         ▼
+┌─────────────────────────────────────────┐
+│  Select CLI Service                     │
+│  ─────────────────────────────          │
+│  Based on preferredCli:                 │
+│  - claude → Claude Agent SDK            │
+│  - codex  → Codex CLI spawn             │
+│  - cursor → Cursor Agent spawn          │
+│  - glm    → GLM API (Anthropic compat)  │
+│  - qwen   → Qwen CLI spawn              │
+└──────────┬──────────────────────────────┘
+           │
+           ▼
+┌─────────────────────────────────────────┐
+│  Prepare Environment                    │
+│  ─────────────────────────────          │
+│  1. Resolve project path                │
+│  2. Append project context              │
+│  3. Build final prompt                  │
+│     (AUTO_INSTRUCTIONS + user + context)│
+└──────────┬──────────────────────────────┘
+           │
+           ▼
+┌─────────────────────────────────────────┐
+│  Execute CLI / SDK                      │
+│  ─────────────────────────────          │
+│  spawn() или SDK.query()                │
+│  с финальным промптом                   │
+└──────────┬──────────────────────────────┘
+           │
+           ▼
+┌─────────────────────────────────────────┐
+│  Process Output Stream                  │
+│  ─────────────────────────────          │
+│  Parse events:                          │
+│  - Text chunks                          │
+│  - Tool use events                      │
+│  - Status updates                       │
+│  - Error messages                       │
+└──────────┬──────────────────────────────┘
+           │
+           ├─────────┬──────────┬──────────┐
+           │         │          │          │
+           ▼         ▼          ▼          ▼
+      ┌────────┐ ┌──────┐ ┌────────┐ ┌────────┐
+      │ Publish│ │ Save │ │ Track  │ │ Update │
+      │ to SSE │ │ to DB│ │ Tools  │ │ Status │
+      └────────┘ └──────┘ └────────┘ └────────┘
+```
+
+### Сервис-специфичные детали
+
+#### Claude Service (SDK-based)
+
+**Файл:** `lib/services/cli/claude.ts`
+
+**Метод:** `executeClaude()`
+
+**Ключевые особенности:**
+- Использует `@anthropic-ai/sdk` напрямую (не CLI процесс)
+- Async generator для streaming
+- Поддержка tool placeholders `[Tool: ...]`
+
+**Промпты:**
+- System Prompt (см. PROMPTS_DOCUMENTATION.md §1.1)
+- Dynamic Context через `appendProjectContext()`
+
+**Обработка инструментов:**
+```typescript
+// Из streaming events
+content_block_delta → {
+  type: 'text_delta',
+  text: "Some text or [Tool: edit-file app/page.tsx]"
+}
+
+// Проверка на placeholder
+if (text.includes('[Tool:')) {
+  handleToolPlaceholderMessage() // Extract и create tool message
+}
+
+// Из полных сообщений
+assistant message → {
+  content: [
+    {type: 'text', text: '...'},
+    {type: 'tool_use', name: 'edit_file', input: {...}}
+  ]
+}
+
+// Для каждого tool_use:
+dispatchToolMessage() → createMessage(messageType: 'tool_use')
+```
+
+#### Codex/Cursor/Qwen Services (spawn-based)
+
+**Общий паттерн:**
+
+1. **Spawn subprocess:**
+```typescript
+const proc = spawn(cliPath, args, {
+  cwd: projectPath,
+  stdio: ['pipe', 'pipe', 'pipe'],
+  env: {...process.env}
+});
+```
+
+2. **Parse stdout:** JSON events или text streams
+
+3. **Handle events:**
+```typescript
+proc.stdout.on('data', (chunk) => {
+  const lines = chunk.toString().split('\n');
+  for (const line of lines) {
+    if (!line.trim()) continue;
+
+    try {
+      const event = JSON.parse(line);
+      handleEvent(event); // Process based on event.type
+    } catch {
+      // Plain text output
+      streamManager.publish({
+        type: 'message',
+        data: {content: line}
+      });
+    }
+  }
+});
+```
+
+4. **Tool tracking:**
+```typescript
+// Codex example
+if (event.type === 'apply_patch') {
+  createMessage({
+    messageType: 'tool_use',
+    metadata: {
+      toolName: 'apply_patch',
+      filePath: event.file,
+      action: 'Edited'
+    }
+  });
+}
+```
+
+#### GLM Service (API-based)
+
+**Файл:** `lib/services/cli/glm.ts`
+
+**Особенность:** Использует Claude Agent SDK с кастомным API endpoint
+
+```typescript
+const sdk = new Anthropic({
+  apiKey: process.env.GLM_API_KEY,
+  baseURL: 'https://api.z.ai/api/anthropic'
+});
+
+// Дальше идентично Claude Service
+```
+
+### Mapping инструментов к действиям
+
+```typescript
+Tool Name          → Action (в UI)
+────────────────────────────────────
+read_file          → 'Read'
+write_file         → 'Created'
+create_file        → 'Created'
+edit_file          → 'Edited'
+apply_patch        → 'Edited'
+update_file        → 'Edited'
+delete_file        → 'Deleted'
+list_files         → 'Searched'
+glob               → 'Searched'
+grep               → 'Searched'
+bash               → 'Executed'
+run_command        → 'Executed'
+exec_command       → 'Executed'
+todo_write         → 'Generated'
+plan_write         → 'Generated'
+web_search         → 'Searched'
+```
+
+### Используемые промпты
+- **AUTO_INSTRUCTIONS** для Codex, Cursor, GLM, Qwen
+- **System Prompt** для Claude
+- **Template Prompts** при initial проекте
+- **Dynamic Context** для всех сервисов
+
+---
+
+## 5. Пайплайн обработки файловых операций
+
+### Описание
+Обрабатывает загрузку, сохранение и управление файлами (в основном изображениями) в рамках проектов.
+
+### ASCII схема
+
+```
+User attaches image to message
+         │
+         ▼
+┌────────────────────────────────────────┐
+│  normalizeImageAttachment()            │
+│  ────────────────────────────           │
+│  Check if:                             │
+│  - file path provided                  │
+│  - OR base64 data                      │
+└──────────┬─────────────────────────────┘
+           │
+           ├─── Path provided ─────┐
+           │                       │
+           ▼                       ▼
+┌──────────────────────┐  ┌──────────────────────┐
+│  Access file         │  │  Decode base64       │
+│  ──────────────      │  │  ──────────────      │
+│  1. Read from disk   │  │  1. Buffer.from()    │
+│  2. Get stats        │  │  2. Infer extension  │
+│  3. Return abs path  │  │  3. Generate name    │
+└──────────┬───────────┘  └──────────┬───────────┘
+           │                         │
+           └──────────┬──────────────┘
+                      │
+                      ▼
+           ┌───────────────────────────┐
+           │  materializeBase64Image() │
+           │  ─────────────────────    │
+           │  1. Create unique ID      │
+           │  2. Save to assets/       │
+           │     [project_id]/[file]   │
+           │  3. Copy to public/       │
+           │     uploads/[file]        │
+           └──────────┬────────────────┘
+                      │
+                      ▼
+           ┌───────────────────────────┐
+           │  Return attachment object │
+           │  ─────────────────────    │
+           │  {                        │
+           │    name: string,          │
+           │    path: string,          │
+           │    url: string,           │
+           │    publicUrl?: string     │
+           │  }                        │
+           └──────────┬────────────────┘
+                      │
+                      ▼
+           ┌───────────────────────────┐
+           │  Add to message metadata  │
+           │  ─────────────────────    │
+           │  metadata: {              │
+           │    attachments: [...]     │
+           │  }                        │
+           └───────────────────────────┘
+```
+
+### Структура хранения файлов
+
+```
+data/
+└── projects/
+    └── [project_id]/
+        ├── assets/              # Оригиналы файлов
+        │   ├── image1.png
+        │   ├── image2.jpg
+        │   └── ...
+        └── ...                  # Другие файлы проекта
+
+public/
+└── uploads/                     # Публично доступные копии
+    ├── [uuid]-image1.png
+    ├── [uuid]-image2.jpg
+    └── ...
+```
+
+### Используемые промпты
+Промпты **НЕ используются**. Это чисто файловые операции.
+
+---
+
+## 6. Пайплайн обработки ошибок
+
+### Описание
+Централизованная обработка ошибок на всех уровнях приложения с передачей в реальном времени клиентам через SSE.
+
+### ASCII схема
+
+```
+Error occurs anywhere in system
+         │
+         ▼
+┌────────────────────────────────────────┐
+│  Catch & Classify Error                │
+│  ────────────────────────               │
+│  Types:                                │
+│  - ValidationError (400)               │
+│  - NotFoundError (404)                 │
+│  - UnauthorizedError (401)             │
+│  - DatabaseError (500)                 │
+│  - CLIError (500)                      │
+│  - NetworkError (502/503)              │
+└──────────┬─────────────────────────────┘
+           │
+           ▼
+┌────────────────────────────────────────┐
+│  Log Error                             │
+│  ────────────────────────               │
+│  console.error() with:                 │
+│  - Error message                       │
+│  - Stack trace                         │
+│  - Context (projectId, requestId)      │
+└──────────┬─────────────────────────────┘
+           │
+           ▼
+┌────────────────────────────────────────┐
+│  Publish to SSE (if applicable)        │
+│  ────────────────────────               │
+│  streamManager.publish({               │
+│    type: 'error',                      │
+│    data: {                             │
+│      message: sanitized,               │
+│      code: errorCode,                  │
+│      timestamp: now                    │
+│    }                                   │
+│  })                                    │
+└──────────┬─────────────────────────────┘
+           │
+           ▼
+┌────────────────────────────────────────┐
+│  Update Request Status (if applicable) │
+│  ────────────────────────               │
+│  markUserRequestAsFailed(requestId, {  │
+│    error: errorMessage,                │
+│    failedAt: now                       │
+│  })                                    │
+└──────────┬─────────────────────────────┘
+           │
+           ▼
+┌────────────────────────────────────────┐
+│  Return HTTP Response                  │
+│  ────────────────────────               │
+│  NextResponse.json({                   │
+│    success: false,                     │
+│    error: message,                     │
+│    code: errorCode                     │
+│  }, statusCode)                        │
+└────────────────────────────────────────┘
+```
+
+### Категории ошибок
+
+**1. Client Errors (4xx):**
+- 400 Bad Request - невалидные данные
+- 401 Unauthorized - отсутствует авторизация
+- 404 Not Found - ресурс не найден
+- 409 Conflict - конфликт (напр. дубликат)
+
+**2. Server Errors (5xx):**
+- 500 Internal Server Error - общая серверная ошибка
+- 502 Bad Gateway - ошибка внешнего сервиса
+- 503 Service Unavailable - сервис недоступен
+
+**3. Application-Specific:**
+- CLI Execution Error - ошибка выполнения CLI
+- Stream Parse Error - ошибка парсинга потока
+- Database Error - ошибка БД
+- Filesystem Error - ошибка ФС
+
+### Обработка по уровням
+
+**API Layer:**
+```typescript
+try {
+  // API operation
+} catch (error) {
+  console.error('[API Error]', error);
+
+  if (error instanceof ValidationError) {
+    return NextResponse.json({
+      success: false,
+      error: error.message
+    }, {status: 400});
+  }
+
+  // Default 500
+  return NextResponse.json({
+    success: false,
+    error: 'Internal server error'
+  }, {status: 500});
+}
+```
+
+**Service Layer:**
+```typescript
+try {
+  // Service operation
+} catch (error) {
+  console.error('[Service Error]', error);
+
+  // Publish to SSE if streaming context
+  if (projectId) {
+    streamManager.publish(projectId, {
+      type: 'error',
+      data: {
+        message: error.message,
+        code: error.code
+      }
+    });
+  }
+
+  throw error; // Re-throw для API layer
+}
+```
+
+**CLI Execution:**
+```typescript
+proc.on('error', (error) => {
+  console.error('[CLI Spawn Error]', error);
+
+  streamManager.publish(projectId, {
+    type: 'error',
+    data: {message: `Failed to start CLI: ${error.message}`}
+  });
+
+  markUserRequestAsFailed(requestId, {
+    error: error.message
+  });
+});
+
+proc.stderr.on('data', (chunk) => {
+  const stderr = chunk.toString();
+  console.error('[CLI stderr]', stderr);
+
+  // Некоторые CLI пишут прогресс в stderr,
+  // не все stderr = ошибки
+  // Фильтруем по ключевым словам
+  if (stderr.includes('ERROR') || stderr.includes('FATAL')) {
+    streamManager.publish(projectId, {
+      type: 'error',
+      data: {message: stderr}
+    });
+  }
+});
+```
+
+### Используемые промпты
+Промпты **НЕ используются**. Это инфраструктурная логика.
+
+---
+
+## Итоговая диаграмма взаимодействия всех пайплайнов
+
+```
+┌──────────────────────────────────────────────────────────────────┐
+│                         CLIENT (Browser)                         │
+└──────────┬───────────────────────────────────────────────┬───────┘
+           │                                               │
+           │ POST /api/projects                            │ GET /stream (SSE)
+           │                                               │
+           ▼                                               ▼
+    ┌──────────────┐                              ┌──────────────────┐
+    │ Pipeline #1  │                              │   Pipeline #3    │
+    │ Init Project │                              │  SSE Streaming   │
+    └──────┬───────┘                              └────────┬─────────┘
+           │                                               │
+           │ POST /act {instruction}                       │
+           ▼                                               │
+    ┌──────────────┐                                       │
+    │ Pipeline #2  │ ──── Publish events ─────────────────►│
+    │ Process Msg  │                                       │
+    └──────┬───────┘                                       │
+           │                                               │
+           ├──► Pipeline #4 (CLI Execution)                │
+           │    ├─► Tools: read/write/bash                 │
+           │    └─► Publish updates ──────────────────────►│
+           │                                               │
+           ├──► Pipeline #5 (File Ops)                     │
+           │    └─► Images/Assets handling                 │
+           │                                               │
+           └──► Pipeline #6 (Error Handling) ──────────────►│
+                └─► All errors routed to SSE
+
+                     ▼ (Client receives all events)
+              ┌─────────────────────┐
+              │  UI Updates         │
+              │  - Messages         │
+              │  - File changes     │
+              │  - Status           │
+              │  - Errors           │
+              └─────────────────────┘
+```
+
+---
+
+## Заключение
+
+Все 6 пайплайнов работают совместно для обеспечения полного цикла AI-ассистированной разработки:
+
+1. **Инициализация** - создание проекта
+2. **Обработка** - формирование промптов и выполнение AI
+3. **Streaming** - real-time обновления для клиента
+4. **CLI Execution** - выполнение инструментов и команд
+5. **File Operations** - управление ресурсами
+6. **Error Handling** - надежная обработка ошибок
+
+Для детальной информации о промптах см. `PROMPTS_DOCUMENTATION.md`.
+
