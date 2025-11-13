@@ -386,3 +386,172 @@ await executeWithCLI(instruction);
 
 ---
 
+## 5. Статусные сообщения (Status Messages)
+
+Статусные сообщения - это пользовательские строки, отображаемые во время выполнения различных операций. Они не являются промптами для AI, но важны для UX.
+
+### 5.1. Codex Service Status Messages
+
+**Расположение:** `lib/services/cli/codex.ts`
+
+**Сообщения:**
+- `"Initializing Codex CLI..."` - При запуске сервиса
+- `"Codex session ready"` - После успешной инициализации
+- `"Codex is processing..."` - Во время обработки запроса
+- `"Codex execution completed"` - После завершения
+
+---
+
+### 5.2. Cursor Service Status Messages
+
+**Расположение:** `lib/services/cli/cursor.ts`
+
+**Сообщения:**
+- `"Initializing Cursor Agent..."` - При запуске
+- `"Cursor Agent detected..."` - При обнаружении агента
+- `"Cursor Agent is processing..."` - Во время работы
+- `"Cursor Agent execution finished"` - После завершения
+
+---
+
+### 5.3. GLM Service Status Messages
+
+**Расположение:** `lib/services/cli/glm.ts`
+
+**Сообщения:**
+- `"Initializing GLM agent..."` - При запуске
+- `"GLM runtime ready"` - После инициализации
+- `"GLM is processing your request..."` - Во время обработки
+- `"GLM execution completed"` - После завершения
+
+---
+
+### 5.4. Qwen Service Status Messages
+
+**Расположение:** `lib/services/cli/qwen.ts`
+
+**Сообщения:**
+- `"Initializing Qwen CLI..."` - При запуске
+- `"Qwen CLI ready"` - После инициализации
+- `"Qwen Coder is processing..."` - Во время обработки
+- `"Qwen execution finished"` - После завершения
+
+---
+
+### 5.5. Claude Service Status Messages
+
+**Расположение:** `lib/services/cli/claude.ts`
+
+**Особенности:**
+Claude Service использует неявные статусные сообщения через функцию `publishStatus()`, которая интегрирована в различные части процесса выполнения.
+
+---
+
+## 6. Итоговая информация
+
+### 6.1. Архитектура промптов
+
+```
+┌─────────────────────────────────────────────────┐
+│           AI Model Request Pipeline             │
+└─────────────────────────────────────────────────┘
+                        │
+                        ▼
+         ┌──────────────────────────┐
+         │   1. System Prompt       │
+         │   (только Claude)        │
+         └──────────────┬───────────┘
+                        │
+                        ▼
+         ┌──────────────────────────┐
+         │   2. AUTO_INSTRUCTIONS   │
+         │   (Codex/Cursor/GLM/     │
+         │    Qwen)                 │
+         └──────────────┬───────────┘
+                        │
+                        ▼
+         ┌──────────────────────────┐
+         │   3. User Request /      │
+         │      Template Prompt     │
+         └──────────────┬───────────┘
+                        │
+                        ▼
+         ┌──────────────────────────┐
+         │   4. appendProjectContext│
+         │   (Dynamic Files List)   │
+         └──────────────┬───────────┘
+                        │
+                        ▼
+         ┌──────────────────────────┐
+         │   5. Final Prompt →      │
+         │      AI Model            │
+         └──────────────────────────┘
+```
+
+---
+
+### 6.2. Статистика промптов
+
+**Общее количество промптов:** 15+
+
+**По категориям:**
+- Системные промпты: 1 (Claude)
+- Автоинструкции: 4 (Codex, Cursor, GLM, Qwen)
+- Шаблонные промпты: 5 (по одному для каждого сервиса)
+- Динамические функции: 1 (appendProjectContext, общая для всех)
+- Статусные сообщения: ~20 (различные для каждого сервиса)
+
+**По сервисам:**
+- Claude Service: 1 системный + 1 шаблонный = 2 промпта
+- Codex Service: 1 AUTO_INSTRUCTIONS + 1 шаблонный + 1 динамический = 3 промпта
+- Cursor Service: 1 AUTO_INSTRUCTIONS + 1 шаблонный + 1 динамический = 3 промпта
+- GLM Service: 1 AUTO_INSTRUCTIONS + 1 шаблонный + 1 динамический = 3 промпта
+- Qwen Service: 1 AUTO_INSTRUCTIONS + 1 шаблонный + 1 динамический = 3 промпта
+
+---
+
+### 6.3. Общие принципы
+
+**Все промпты следуют единым принципам:**
+
+1. **Автономность** - AI должен работать без постоянных подтверждений
+2. **Структурированность** - Использование Next.js 15, TypeScript, Tailwind CSS
+3. **Контекстность** - Обогащение информацией о файлах проекта
+4. **Краткость** - Минимум лишних объяснений, максимум действий
+5. **Безопасность** - Запрет на создание вложенных директорий без явного запроса
+
+**Технологический стек (стандартный для всех сервисов):**
+- Next.js 15 (Cursor без версии)
+- App Router
+- TypeScript
+- Tailwind CSS
+
+**Исключения файловой системы (стандартные для всех):**
+```
+node_modules, .next, .git, dist, build, .turbo, .vercel, out, coverage
+```
+
+---
+
+### 6.4. Расположение промптов в кодовой базе
+
+```
+/home/user/Claudable/
+└── lib/
+    └── services/
+        └── cli/
+            ├── claude.ts    (System Prompt + Template)
+            ├── codex.ts     (AUTO_INSTRUCTIONS + Template + appendProjectContext)
+            ├── cursor.ts    (AUTO_INSTRUCTIONS + Template + appendProjectContext)
+            ├── glm.ts       (AUTO_INSTRUCTIONS + Template + appendProjectContext)
+            └── qwen.ts      (AUTO_INSTRUCTIONS + Template + appendProjectContext)
+```
+
+---
+
+## Заключение
+
+Все промпты в приложении Claudable спроектированы для обеспечения консистентной, автономной и эффективной работы AI агентов. Они используют единую архитектуру с динамическим обогащением контекста и следуют четким принципам разработки на основе Next.js, TypeScript и Tailwind CSS.
+
+Для получения актуальной информации о промптах всегда обращайтесь к исходным файлам в директории `lib/services/cli/`.
+
