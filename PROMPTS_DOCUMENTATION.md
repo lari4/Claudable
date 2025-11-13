@@ -249,3 +249,140 @@ Set up the basic project structure and implement the requested features.`
 
 ---
 
+## 4. Динамические контекстные промпты (Dynamic Context Prompts)
+
+Динамические промпты - это функции, которые добавляют информацию о текущем состоянии проекта к базовым инструкциям. Они выполняются во время выполнения для обогащения контекста AI агента.
+
+### 4.1. appendProjectContext - Универсальная функция
+
+**Расположение:**
+- `lib/services/cli/codex.ts:457-480`
+- `lib/services/cli/cursor.ts:106-130`
+- `lib/services/cli/glm.ts:79-104`
+- `lib/services/cli/qwen.ts:87-112`
+
+**Назначение:** Добавляет информацию о текущих файлах проекта к базовым инструкциям. Используется всеми сервисами для обогащения контекста AI агента информацией о файловой системе.
+
+**Процесс работы:**
+1. Сканирует директорию проекта (рекурсивно до 2 уровней вложенности)
+2. Исключает системные и служебные папки (node_modules, .next, .git и т.д.)
+3. Собирает список видимых файлов
+4. Формирует контекстный промпт с этим списком
+
+**Исключаемые директории:**
+```typescript
+const IGNORE_DIRS = [
+  'node_modules',
+  '.next',
+  '.git',
+  'dist',
+  'build',
+  '.turbo',
+  '.vercel',
+  'out',
+  'coverage',
+];
+```
+
+**Шаблон промпта:**
+```typescript
+`${baseInstruction}
+
+<current_project_context>
+Current files in project directory: ${visible.sort().join(', ')}
+Work directly in the current directory. Do not create subdirectories unless specifically requested.
+</current_project_context>`
+```
+
+**Пример результата:**
+```
+Act autonomously without asking for confirmations...
+[базовые инструкции]
+
+<current_project_context>
+Current files in project directory: README.md, app/layout.tsx, app/page.tsx, package.json, tailwind.config.ts, tsconfig.json
+Work directly in the current directory. Do not create subdirectories unless specifically requested.
+</current_project_context>
+```
+
+**Особенности реализации:**
+
+#### Codex Service (codex.ts:457-480)
+```typescript
+async function appendProjectContext(baseInstruction: string, projectPath: string): Promise<string> {
+  const visible: string[] = [];
+
+  // Recursive scanning with depth limit
+  function scanDir(dir: string, depth = 0) {
+    if (depth > 2) return;
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+
+    for (const entry of entries) {
+      if (IGNORE_DIRS.includes(entry.name)) continue;
+
+      const fullPath = path.join(dir, entry.name);
+      const relative = path.relative(projectPath, fullPath);
+
+      if (entry.isDirectory()) {
+        scanDir(fullPath, depth + 1);
+      } else {
+        visible.push(relative);
+      }
+    }
+  }
+
+  try {
+    scanDir(projectPath);
+  } catch (err) {
+    // Silent fail - context enrichment is optional
+  }
+
+  if (visible.length === 0) {
+    return baseInstruction;
+  }
+
+  return `${baseInstruction}\n\n<current_project_context>\nCurrent files in project directory: ${visible.sort().join(', ')}\nWork directly in the current directory. Do not create subdirectories unless specifically requested.\n</current_project_context>`;
+}
+```
+
+#### Cursor Service (cursor.ts:106-130)
+Идентична реализации Codex
+
+#### GLM Service (glm.ts:79-104)
+Идентична реализации Codex
+
+#### Qwen Service (qwen.ts:87-112)
+Идентична реализации Codex
+
+---
+
+### 4.2. Применение динамических промптов
+
+**Когда используется:**
+- При каждом вызове AI агента
+- После AUTO_INSTRUCTIONS, но перед отправкой в модель
+- Для всех типов запросов (не только инициализация)
+
+**Цепочка формирования промпта:**
+1. Базовая инструкция (AUTO_INSTRUCTIONS или системный промпт)
+2. + Пользовательский запрос
+3. + Динамический контекст проекта (через appendProjectContext)
+4. = Финальный промпт для AI модели
+
+**Пример финальной сборки (codex.ts):**
+```typescript
+// 1. Базовые инструкции
+let instruction = AUTO_INSTRUCTIONS;
+
+// 2. Добавляем пользовательский запрос
+instruction += `\n\n${userRequest}`;
+
+// 3. Обогащаем контекстом проекта
+instruction = await appendProjectContext(instruction, projectPath);
+
+// 4. Отправляем в модель
+await executeWithCLI(instruction);
+```
+
+---
+
