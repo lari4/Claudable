@@ -136,3 +136,116 @@ Explain your plan briefly before making changes when helpful.`;
 
 ---
 
+## 3. Шаблонные промпты (Template Prompts)
+
+Шаблонные промпты используются для генерации динамических инструкций на основе пользовательского ввода. Основное применение - инициализация новых проектов.
+
+### 3.1. Claude Service - Initialize Project Template
+
+**Расположение:** `lib/services/cli/claude.ts:1166-1172`
+
+**Назначение:** Генерация промпта для создания нового Next.js проекта через Claude Agent SDK. Использует пользовательские требования для настройки базовой структуры проекта.
+
+**Параметры шаблона:**
+- `${initialPrompt}` - Требования пользователя к проекту
+
+**Особенности:**
+- Принудительное использование Next.js 15
+- Обязательный стек: App Router, TypeScript, Tailwind CSS
+- Настройка базовой структуры проекта
+- Реализация запрошенных функций
+
+**Промпт:**
+```typescript
+`Create a new Next.js 15 application with the following requirements:
+${initialPrompt}
+
+Use App Router, TypeScript, and Tailwind CSS.
+Set up the basic project structure and implement the requested features.`
+```
+
+---
+
+### 3.2. Codex Service - Initialize Project Template
+
+**Расположение:** `lib/services/cli/codex.ts:1018-1024`
+
+**Назначение:** Идентичный промпт для Codex CLI при инициализации проекта.
+
+**Параметры шаблона:**
+- `${initialPrompt}` - Требования пользователя к проекту
+
+**Промпт:**
+```typescript
+`Create a new Next.js 15 application with the following requirements:
+${initialPrompt}
+
+Use App Router, TypeScript, and Tailwind CSS.
+Set up the basic project structure and implement the requested features.`
+```
+
+---
+
+### 3.3. Cursor Service - Initialize Project Template
+
+**Расположение:** `lib/services/cli/cursor.ts:518-523`
+
+**Назначение:** Версия для Cursor Agent (без указания версии Next.js 15).
+
+**Параметры шаблона:**
+- `${initialPrompt}` - Требования пользователя к проекту
+
+**Особенности:**
+- Не указывается конкретная версия Next.js (просто "Next.js application")
+
+**Промпт:**
+```typescript
+`Create a new Next.js application with the following requirements:
+${initialPrompt}
+
+Use the App Router, TypeScript, and Tailwind CSS.
+Set up the project structure and implement the requested features.`
+```
+
+---
+
+### 3.4. GLM Service - Initialize Project Template
+
+**Расположение:** `lib/services/cli/glm.ts:762-767`
+
+**Назначение:** Шаблон для инициализации проекта через Zhipu GLM модели.
+
+**Параметры шаблона:**
+- `${initialPrompt}` - Требования пользователя к проекту
+
+**Промпт:**
+```typescript
+`Create a new Next.js 15 application with the following requirements:
+${initialPrompt}
+
+Use App Router, TypeScript, and Tailwind CSS.
+Set up the basic project structure and implement the requested features.`
+```
+
+---
+
+### 3.5. Qwen Service - Initialize Project Template
+
+**Расположение:** `lib/services/cli/qwen.ts:352-357`
+
+**Назначение:** Шаблон для инициализации проекта через Alibaba Qwen Coder.
+
+**Параметры шаблона:**
+- `${initialPrompt}` - Требования пользователя к проекту
+
+**Промпт:**
+```typescript
+`Create a new Next.js 15 application with the following requirements:
+${initialPrompt}
+
+Use App Router, TypeScript, and Tailwind CSS.
+Set up the basic project structure and implement the requested features.`
+```
+
+---
+
